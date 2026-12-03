@@ -1,0 +1,13 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.8",
+	"Category": "",
+	"Description": "Minimal dedicated server that proves -WaitAndFork on Linux.",
+	"Modules": [
+		{
+			"Name": "ForkProof",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}

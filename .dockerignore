@@ -1,0 +1,5 @@
+ForkProof/
+Packaged/**/*.debug
+Packaged/**/*.sym
+*.md
+build-server.sh
