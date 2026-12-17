@@ -1,5 +1,7 @@
 # Unreal Engine server forking on Edgegap
 
+![Unreal Engine Server Forking](docs/images/card.jpg)
+
 Several Unreal Engine dedicated servers in one Edgegap deployment, forked from one parent process with Unreal's `-WaitAndFork`, sharing memory through Linux copy-on-write. Everything below was run on UE 5.8.4: locally in Docker with no privileges, then on Edgegap, with a client connected to each forked server.
 
 | Files | What they are |
@@ -10,6 +12,7 @@ Several Unreal Engine dedicated servers in one Edgegap deployment, forked from o
 | `launch.sh` | Starts the parent, waits until it is ready, forks the children, then prints a status and memory line every minute. |
 | `fork-signal.c` | 30-line helper that sends the fork signal with a value (`sigqueue`). |
 | `mem-report.sh` | Rss and Pss of every server process, from `/proc/<pid>/smaps_rollup`. |
+| `scripts/edgegap-setup.sh`, `.ps1` | Pushes the image and creates the Edgegap app and version through the Edgegap API. |
 
 ## What server forking is and why it saves memory
 
@@ -22,7 +25,7 @@ A dedicated server spends most of its startup memory on things every match needs
 - Unreal Engine **5.8.4** for the server build. This guide uses Epic's development container image `ghcr.io/epicgames/unreal-engine:dev-slim-5.8.4`, which needs a GitHub account linked to an Epic Games account (see Epic's documentation on Unreal Engine container images), and `docker login ghcr.io` with that GitHub account. The other route is building the engine from source; a Launcher install cannot build Server targets.
 - A Linux Docker host for the build (WSL 2 works) with about 90 GB free: the image is 82.5 GB unpacked.
 - Docker to build and push the image, `linux/amd64`.
-- An Edgegap account. The Edgegap steps below use the Edgegap MCP tools; every step has a dashboard equivalent.
+- An Edgegap account and an [API token](https://app.edgegap.com/user-settings?tab=tokens). `scripts/edgegap-setup.sh` (bash, needs `curl` and `jq`) or `scripts/edgegap-setup.ps1` (PowerShell) does the Edgegap setup through the API.
 - Optional, for a client test: the same engine version with the Windows editor (the Launcher install is enough for a client).
 
 ## What the engine does: source check (UE 5.8.4)
@@ -144,19 +147,72 @@ Process behaviour seen locally:
 
 ## Edgegap deployment
 
-1. Push with a new tag per build (UTC timestamp):
+### Set up with the API
 
-   ```bash
-   docker tag forkproof:local registry.edgegap.com/<project>/unreal-server-forking:20261203-1702
-   docker push registry.edgegap.com/<project>/unreal-server-forking:20261203-1702
-   ```
+One run of the setup script pushes the image and registers it, with no dashboard step:
 
-2. Create the application `unreal-server-forking` and a version:
-   - image `registry.edgegap.com` / `<project>/unreal-server-forking` / `20261203-1702`;
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"
+./scripts/edgegap-setup.sh --image forkproof:local
+```
+
+```powershell
+$env:EDGEGAP_API_TOKEN = "token <your API token>"
+./scripts/edgegap-setup.ps1 -Image forkproof:local
+```
+
+It:
+
+1. creates your Container Registry if needed (`POST /v3/container-registry`), gets short-lived push credentials (`POST /v3/container-registry/short-lived-credentials`), runs `docker login --password-stdin`, pushes `unreal-server-forking:<UTC YYYYMMDD-HHMM>` and deletes the credentials right after the push;
+2. creates the application `unreal-server-forking` and a version named after the tag:
+   - image `registry.edgegap.com` / `<project>/unreal-server-forking` / `<tag>`, on the Edgegap registry;
    - ports **7777, 7778, 7779, all UDP** (named `server1`..`server3`), one per child;
-   - 1 vCPU, memory sized for all children together (1024 MB is enough for this map; the test used 2048 MB, see below);
-   - restart policy `never`, a max duration for tests, env `STATUS_EVERY=60`.
-3. Deploy in one location and wait for it to be ready. Each internal port gets its own external port, e.g.:
+   - 1 vCPU, memory sized for all children together (1024 MB is enough for this map; `--memory 2048` reproduces the test below);
+   - restart policy `never`, a 30-minute max duration, env `STATUS_EVERY=60`.
+
+Run it again with the same `--tag` to push a rebuilt image to the same version. Options: `--tag`, `--app`, `--memory` (`-Tag`, `-App`, `-Memory` in PowerShell).
+
+<details>
+<summary>The same calls with curl</summary>
+
+```bash
+API=https://api.edgegap.com; AUTH="authorization: $EDGEGAP_API_TOKEN"; TAG=$(date -u +%Y%m%d-%H%M)
+
+# Registry (no body) and short-lived push credentials (fields: id, username, secret).
+curl -s -X POST $API/v3/container-registry -H "$AUTH"                     # returns your registry project
+curl -s -X POST $API/v3/container-registry/short-lived-credentials -H "$AUTH" \
+  -H 'content-type: application/json' -d '{"label":"unreal-server-forking"}'
+printf '%s' "<secret>" | docker login registry.edgegap.com --username "<username>" --password-stdin
+docker tag forkproof:local registry.edgegap.com/<project>/unreal-server-forking:$TAG
+docker push registry.edgegap.com/<project>/unreal-server-forking:$TAG
+curl -s -X DELETE $API/v3/container-registry/short-lived-credentials/<id> -H "$AUTH"
+
+# App and version.
+curl -s -X POST $API/v1/app -H "$AUTH" -H 'content-type: application/json' -d '{"name":"unreal-server-forking","is_active":true}'
+curl -s -X POST $API/v1/app/unreal-server-forking/version -H "$AUTH" -H 'content-type: application/json' -d '{
+  "name":"'$TAG'","is_active":true,"docker_repository":"registry.edgegap.com","registry_profile":"Edgegap",
+  "docker_image":"<project>/unreal-server-forking","docker_tag":"'$TAG'","req_cpu":1024,"req_memory":1024,
+  "max_duration":30,"restart_policy":"never",
+  "ports":[{"port":7777,"protocol":"UDP","to_check":true,"name":"server1"},
+           {"port":7778,"protocol":"UDP","to_check":true,"name":"server2"},
+           {"port":7779,"protocol":"UDP","to_check":true,"name":"server3"}],
+  "envs":[{"key":"STATUS_EVERY","value":"60","is_hidden":false}]}'
+
+# Deploy near an IP, read its ports, stop it.
+curl -s -X POST $API/v1/deploy -H "$AUTH" -H 'content-type: application/json' \
+  -d '{"app_name":"unreal-server-forking","version_name":"'$TAG'","ip_list":["<your public IP>"]}'   # returns request_id
+curl -s $API/v1/status/<request_id> -H "$AUTH"            # current_status, public_ip, ports.server1..3.external
+curl -s $API/v1/deployment/<request_id>/container-logs -H "$AUTH"
+curl -s -X DELETE $API/v1/stop/<request_id> -H "$AUTH"
+```
+
+</details>
+
+You can also create the app and version in the [dashboard](https://app.edgegap.com) with the values above.
+
+### Deploy and connect
+
+1. Deploy the version in one location (`POST /v1/deploy` above, or the Edgegap MCP tools) and wait for it to be ready. Each internal port gets its own external port, e.g.:
 
    | Internal | External |
    |---|---|
@@ -164,15 +220,15 @@ Process behaviour seen locally:
    | 7778/udp | 31605 |
    | 7779/udp | 31833 |
 
-4. Client test: three Windows clients (same project, UE 5.8 editor in `-game -nullrhi` mode), one per external port:
+2. Client test: three Windows clients (same project, UE 5.8 editor in `-game -nullrhi` mode), one per external port:
 
    ```
    UnrealEditor.exe ForkProof.uproject <public-ip>:31867 -game -nullrhi -nosound -log
    ```
 
    Each client logged `Welcomed by server (Level: /Engine/Maps/Entry, Game: /Script/Engine.GameModeBase)`, and the deployment log showed a `Login request` in `[child1]`, `[child2]` and `[child3]`.
-5. The comparison runs used the same version with env `MODE=separate` (3 servers, no forking) and `MODE=separate NUM_CHILDREN=1` (one server alone).
-6. Stop every deployment when done.
+3. The comparison runs used the same version with env `MODE=separate` (3 servers, no forking) and `MODE=separate NUM_CHILDREN=1` (one server alone).
+4. Stop every deployment when done.
 
 ### Differences from local Docker
 
